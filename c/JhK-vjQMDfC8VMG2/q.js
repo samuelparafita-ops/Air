@@ -3,15 +3,23 @@
 // The questions are not in this repository in readable form: data.json holds them encrypted
 // (AES-GCM, 256-bit key). The key travels only in the link's fragment (#k=...), which the
 // browser never sends to the server, so neither the public repository nor the server logs
-// can reveal the content. Answers stay on the phone (localStorage) until the person sends
-// them by WhatsApp or e-mail; nothing is posted to any server.
+// can reveal the content.
+//
+// Answers are saved automatically: a few seconds after each change, the whole answer set is
+// encrypted on the phone to AIR's public key (ECDH P-256 + AES-GCM) and posted to "guardar"
+// next to this page. nginx passes that one path to a small receiver on the server's internal
+// network, which appends it to a file. Only the private key, which is not on the server or in
+// this repository, can read the answers. The receiver accepts only senders that opened the
+// page with the QR key (kid, a hash of that key). A copy stays on the phone as a draft.
 (function () {
   "use strict";
 
-  var WHATSAPP = "34634055428";
-  var EMAIL = "air@airconsulting.es";
+  var ENDPOINT = "guardar";
+  var ANSWER_KEY = { kty: "EC", crv: "P-256", x: "R68ONlZmMnww_HyTphJ_yV_TQOTcVmOfxHXPREFEFbI", y: "mRfVIKMnryeGEq07ic3XaxVMm9iTc6Dy_BQJqhQCwNw" };
   var KEY_SLOT = "cuestionario-k";
-  var DRAFT_SLOT = "cuestionario-borrador-v1";
+  var DRAFT_SLOT = "cuestionario-borrador-v2";
+  var RID_SLOT = "cuestionario-rid";
+  var SAVE_DELAY_MS = 2500;
 
   var stateEl = document.getElementById("state");
   var app = document.getElementById("app");
@@ -31,6 +39,16 @@
     var bin = atob(s), out = new Uint8Array(bin.length);
     for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
+  }
+
+  function toB64url(buf) {
+    var bytes = new Uint8Array(buf), bin = "";
+    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  function randomId() {
+    return toB64url(crypto.getRandomValues(new Uint8Array(12)));
   }
 
   // Take the key from the fragment, keep it for reloads in this tab only, and remove it
@@ -66,35 +84,61 @@
       fetch("data.json", { cache: "no-store" }).then(function (r) {
         if (!r.ok) throw new Error("http " + r.status);
         return r.json();
-      })
+      }),
+      crypto.subtle.digest("SHA-256", keyBytes)
     ]).then(function (res) {
       var data = res[1];
-      return crypto.subtle.decrypt({ name: "AES-GCM", iv: fromB64url(data.iv) }, res[0], fromB64url(data.ct));
-    }).then(function (plain) {
+      var kid = toB64url(res[2]).slice(0, 22);
+      return crypto.subtle.decrypt({ name: "AES-GCM", iv: fromB64url(data.iv) }, res[0], fromB64url(data.ct))
+        .then(function (plain) { return { plain: plain, kid: kid }; });
+    }).then(function (r) {
       // The decrypted HTML is our own content (it only decrypts with our key), not user input.
-      app.innerHTML = new TextDecoder().decode(plain);
+      app.innerHTML = new TextDecoder().decode(r.plain);
       stateEl.hidden = true;
-      start();
+      start(r.kid);
     }).catch(function () {
-      fail("No se ha podido abrir el cuestionario.", "Escanead de nuevo el código QR. Si sigue sin abrirse, escribid a " + EMAIL + ".");
+      fail("No se ha podido abrir el cuestionario.", "Escanead de nuevo el código QR. Si sigue sin abrirse, escribid a air@airconsulting.es.");
     });
   }
 
-  function start() {
+  // Encrypts the answer set to AIR's public key: a fresh key pair per save, ECDH with
+  // AIR's key, and AES-GCM with the derived key.
+  function seal(obj) {
+    var pub, eph;
+    return crypto.subtle.importKey("jwk", ANSWER_KEY, { name: "ECDH", namedCurve: "P-256" }, false, [])
+      .then(function (k) { pub = k; return crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveKey"]); })
+      .then(function (pair) {
+        eph = pair;
+        return crypto.subtle.deriveKey({ name: "ECDH", public: pub }, eph.privateKey, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+      })
+      .then(function (aes) {
+        var iv = crypto.getRandomValues(new Uint8Array(12));
+        var plain = new TextEncoder().encode(JSON.stringify(obj));
+        return Promise.all([
+          crypto.subtle.encrypt({ name: "AES-GCM", iv: iv }, aes, plain),
+          crypto.subtle.exportKey("raw", eph.publicKey)
+        ]).then(function (r) { return { iv: toB64url(iv), ct: toB64url(r[0]), epk: toB64url(r[1]) }; });
+      });
+  }
+
+  function start(kid) {
     var form = document.getElementById("form");
     var who = document.getElementById("who");
-    var summary = document.getElementById("summary");
     var statusEl = document.getElementById("status");
     var progressText = document.getElementById("progress-text");
     var dock = document.getElementById("dock");
     var dockText = document.getElementById("dock-text");
     var dockFill = document.getElementById("dock-fill");
-    var wa = document.getElementById("send-wa");
-    var mail = document.getElementById("send-mail");
-    var share = document.getElementById("send-share");
+    var savedEl = document.getElementById("saved");
+    var finishBtn = document.getElementById("finish");
     var clearBtn = document.getElementById("clear");
-    var clearArmed = false;
     var questions = Array.prototype.slice.call(document.querySelectorAll("fieldset.q"));
+    var clearArmed = false;
+    var timer = null, saving = false, again = false, finished = false;
+
+    var rid = null;
+    try { rid = localStorage.getItem(RID_SLOT); } catch (e) {}
+    if (!rid) { rid = randomId(); try { localStorage.setItem(RID_SLOT, rid); } catch (e) {} }
 
     // Answer buttons from data-opts; listings (4a-4f) also get a "how often" field.
     questions.forEach(function (fs) {
@@ -136,35 +180,39 @@
       return parts.join("; ");
     }
 
-    function text() {
-      var lines = ["Cuestionario de pantallas", "Responde: " + (who.value.trim() || "(sin indicar)"), ""];
+    function collect() {
+      var answers = {};
       questions.forEach(function (fs) {
-        var title = fs.querySelector("legend").textContent.trim();
-        lines.push(fs.getAttribute("data-q") + ". " + title + ": " + (answerOf(fs) || "—"));
+        answers[fs.getAttribute("data-q")] = { pregunta: fs.querySelector("legend").textContent.trim(), respuesta: answerOf(fs) };
       });
-      return lines.join("\n");
+      return { nombre: who.value.trim(), respuestas: answers, guardado: new Date().toISOString(), terminado: finished };
+    }
+
+    function hasContent() {
+      return who.value.trim() !== "" || questions.some(function (fs) { return answerOf(fs) !== ""; });
+    }
+
+    function showSaved(kind, text) {
+      savedEl.className = "saved" + (kind ? " " + kind : "");
+      savedEl.textContent = text;
     }
 
     function render() {
       var done = questions.filter(function (fs) { return answerOf(fs) !== ""; }).length;
       var total = questions.length;
-      var body = text();
-      summary.value = body;
       progressText.textContent = done + " de " + total + " preguntas contestadas.";
-      dockText.innerHTML = "";
+      dockText.textContent = "";
       var b = document.createElement("b"); b.textContent = String(done);
       dockText.appendChild(b);
       dockText.appendChild(document.createTextNode(" de " + total + " contestadas"));
       dockFill.style.width = Math.round(100 * done / total) + "%";
-      wa.href = "https://wa.me/" + WHATSAPP + "?text=" + encodeURIComponent(body);
-      mail.href = "mailto:" + EMAIL + "?subject=" + encodeURIComponent("Cuestionario de pantallas") + "&body=" + encodeURIComponent(body);
       document.querySelectorAll(".opts label").forEach(function (l) {
         l.classList.toggle("on", l.querySelector("input").checked);
       });
     }
 
-    function save() {
-      var data = { who: who.value, fields: {} };
+    function saveDraft() {
+      var data = { who: who.value, finished: finished, fields: {} };
       form.querySelectorAll("input, textarea").forEach(function (el) {
         if (el.type === "radio") { if (el.checked) data.fields[el.name] = el.value; }
         else if (el.id) data.fields[el.id] = el.value;
@@ -172,12 +220,13 @@
       try { localStorage.setItem(DRAFT_SLOT, JSON.stringify(data)); } catch (e) {}
     }
 
-    function restore() {
+    function restoreDraft() {
       var raw = null, data = null;
       try { raw = localStorage.getItem(DRAFT_SLOT); } catch (e) {}
       if (!raw) return;
       try { data = JSON.parse(raw); } catch (e) { return; }
       who.value = data.who || "";
+      finished = data.finished === true;
       Object.keys(data.fields || {}).forEach(function (k) {
         var radios = form.querySelectorAll('input[type=radio][name="' + CSS.escape(k) + '"]');
         if (radios.length) {
@@ -189,55 +238,98 @@
       });
     }
 
+    // One save at a time; changes made while saving trigger one more save afterwards.
+    function sendNow(keepalive) {
+      if (!hasContent()) return Promise.resolve(true);
+      if (saving) { again = true; return Promise.resolve(false); }
+      saving = true;
+      showSaved("", "Guardando…");
+      return seal(collect()).then(function (sealed) {
+        return fetch(ENDPOINT, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ kid: kid, rid: rid, fin: finished, iv: sealed.iv, ct: sealed.ct, epk: sealed.epk }),
+          keepalive: !!keepalive,
+          cache: "no-store"
+        });
+      }).then(function (r) {
+        return r.ok ? r.json() : { ok: false };
+      }).then(function (res) {
+        if (!res || res.ok !== true) throw new Error("not saved");
+        showSaved("ok", "Respuestas guardadas");
+        return true;
+      }).catch(function () {
+        showSaved("err", "Sin conexión: se guardará al volver la conexión");
+        return false;
+      }).then(function (ok) {
+        saving = false;
+        if (again) { again = false; schedule(); }
+        return ok;
+      });
+    }
+
+    function schedule() {
+      clearTimeout(timer);
+      timer = setTimeout(function () { sendNow(false); }, SAVE_DELAY_MS);
+    }
+
     function changed() {
       clearArmed = false;
-      clearBtn.textContent = "Borrar todas las respuestas";
-      save(); render();
+      clearBtn.textContent = "Empezar de nuevo, para otra persona";
+      saveDraft(); render(); schedule();
     }
     form.addEventListener("input", changed);
     form.addEventListener("change", changed);
     who.addEventListener("input", changed);
 
-    if (navigator.share) {
-      share.hidden = false;
-      share.addEventListener("click", function () {
-        navigator.share({ title: "Cuestionario de pantallas", text: text() }).catch(function () {});
+    // Save straight away when the page is hidden (phone locked, app switched) or back online.
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState === "hidden" && timer) { clearTimeout(timer); timer = null; sendNow(true); }
+    });
+    window.addEventListener("online", function () { sendNow(false); });
+
+    finishBtn.addEventListener("click", function () {
+      finished = true;
+      saveDraft();
+      clearTimeout(timer);
+      statusEl.textContent = "Guardando…";
+      sendNow(false).then(function (ok) {
+        if (ok) {
+          statusEl.textContent = "";
+          var p = document.createElement("p");
+          p.className = "done-msg";
+          p.textContent = "Gracias. Vuestras respuestas están guardadas.";
+          statusEl.appendChild(p);
+        } else {
+          statusEl.textContent = "No se ha podido guardar ahora. Lo intentará solo al volver la conexión; podéis cerrar cuando aparezca «Respuestas guardadas».";
+        }
       });
-    }
-
-    document.getElementById("copy").addEventListener("click", function () {
-      var body = text();
-      var fallback = function () {
-        summary.closest("details").open = true;
-        summary.focus(); summary.select();
-        statusEl.textContent = "Texto seleccionado: copiadlo con el menú del teléfono.";
-      };
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(body).then(function () {
-          statusEl.textContent = "Texto copiado. Pegadlo en un correo o un WhatsApp.";
-        }, fallback);
-      } else { fallback(); }
     });
 
-    // Two taps to clear, so one slip does not lose the answers.
+    // Two taps, so one slip does not lose the answers. Starts a new person (new rid);
+    // what the previous person saved stays saved.
     clearBtn.addEventListener("click", function () {
-      if (!clearArmed) { clearArmed = true; clearBtn.textContent = "Pulsad otra vez para borrarlo todo"; return; }
-      form.reset(); who.value = "";
-      try { localStorage.removeItem(DRAFT_SLOT); } catch (e) {}
-      clearArmed = false; clearBtn.textContent = "Borrar todas las respuestas";
-      statusEl.textContent = "Respuestas borradas.";
+      if (!clearArmed) { clearArmed = true; clearBtn.textContent = "Pulsad otra vez: se empieza en blanco"; return; }
+      clearTimeout(timer);
+      form.reset(); who.value = ""; finished = false;
+      rid = randomId();
+      try { localStorage.setItem(RID_SLOT, rid); localStorage.removeItem(DRAFT_SLOT); } catch (e) {}
+      clearArmed = false; clearBtn.textContent = "Empezar de nuevo, para otra persona";
+      statusEl.textContent = "Cuestionario en blanco para otra persona.";
+      showSaved("", "");
       render();
+      window.scrollTo({ top: 0, behavior: "smooth" });
     });
 
-    // The bottom bar scrolls to the send section without touching the address bar.
     document.getElementById("dock-send").addEventListener("click", function (e) {
       e.preventDefault();
       document.getElementById("send").scrollIntoView({ behavior: "smooth", block: "start" });
     });
 
-    restore();
+    restoreDraft();
     render();
     dock.hidden = false;
+    if (hasContent()) sendNow(false);
   }
 
   open();
