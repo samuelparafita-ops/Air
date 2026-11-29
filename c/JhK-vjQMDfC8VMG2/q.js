@@ -300,6 +300,8 @@
           p.className = "done-msg";
           p.textContent = "Gracias. Vuestras respuestas están guardadas.";
           statusEl.appendChild(p);
+          // Once saved, go to AIR's home page, so the questionnaire is closed for this person.
+          setTimeout(function () { location.replace("https://airconsulting.es/"); }, 2500);
         } else {
           statusEl.textContent = "No se ha podido guardar ahora. Lo intentará solo al volver la conexión; podéis cerrar cuando aparezca «Respuestas guardadas».";
         }
